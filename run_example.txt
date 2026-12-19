@@ -1,0 +1,1 @@
+usage: refund.py --purchase-date 2026-12-12 --request-date 2026-12-17 --bill yes --opened no --amount 250 --payment-method cash

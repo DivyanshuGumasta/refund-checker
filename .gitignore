@@ -1,0 +1,23 @@
+# Virtual environments
+refund_venv/
+venv/
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local/reference documents (not for GitHub)
+Cafe refund SOP.pdf
