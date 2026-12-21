@@ -2,6 +2,7 @@
 refund_venv/
 venv/
 .venv/
+.env
 
 # Python
 __pycache__/
@@ -21,3 +22,7 @@ Thumbs.db
 
 # Local/reference documents (not for GitHub)
 Cafe refund SOP.pdf
+
+# Ink frontend dependencies & runtime refund log
+ink_chat/node_modules/
+refunds.json

@@ -28,6 +28,9 @@ This project implements the café's refund SOP as a small, auditable decision to
 refund-checker/
 ├── Cafe refund SOP.pdf   # Original SOP (input/reference)
 ├── refund.py             # Single-file refund decision CLI
+├── chatbot_refund.py     # Gemini + React Ink terminal chatbot launcher/backend
+├── ink_chat/             # NieR: Automata themed React Ink UI (Node)
+├── refunds.json          # Runtime log of evaluated refunds (created on first refund)
 ├── agents.md             # This guide
 └── refund_venv/          # Local Python virtual environment (not committed)
 ```
@@ -76,6 +79,18 @@ Runs SOP scenario checks (approve/reject/manager cases, boundary cases like 7 da
 ./refund_venv/bin/python refund.py --self-test
 ```
 
+### Refund chatbot (React Ink + Gemini)
+```bash
+./refund_venv/bin/python chatbot_refund.py
+```
+- Starts with: "Tell me about the refund you need to process."
+- Uses `gemini-3.5-flash-lite` by default (override with `--model` or `GEMINI_MODEL`).
+- Reads `API_KEY` from `.env`, uses `Cafe refund SOP.pdf` as the source of truth (prompt + `refund.py` evaluation logic), and appends every evaluated refund to `refunds.json`.
+- UI theme: NieR: Automata (charcoal/beige/crimson, YoRHa terminal styling) in `ink_chat/theme.js` + `ink_chat/cli.js`.
+- Commands: `/help`, `/clear` (reset chat, keeps `refunds.json`), `/quit`; PgUp/PgDn scrolls the transcript, ↑/↓ recalls sent messages.
+- Requires Node.js (dependencies in `ink_chat/node_modules`; delete `ink_chat/node_modules` and the launcher will run `npm install` again).
+- Offline checks: `./refund_venv/bin/python chatbot_refund.py --self-test`.
+
 ## Output
 The tool prints:
 - Final decision (`Approve` / `Reject` / `Ask manager`)
@@ -106,8 +121,8 @@ The tool prints:
 - Documents any SOP interpretation decisions (e.g., "within 7 days" boundary).
 
 ## Conventions & Notes
-- **Single-file constraint:** keep the implementation in `refund.py` unless there is a strong reason to split.
-- **No external deps:** standard library only.
+- **Single-file constraint:** keep the core decision CLI in `refund.py` unless there is a strong reason to split; chatbot work lives in `chatbot_refund.py` + `ink_chat/`.
+- **No external deps (refund.py):** standard library only. The chatbot backend also uses the Python standard library; its UI uses React Ink via npm in `ink_chat/`.
 - **Boundary interpretation (current):** "within 7 days of purchase" is treated as `days_since_purchase <= 7` (day 7 is eligible, day 8 is not). This is encoded in the self-tests.
 - **Amounts:** parsed as decimal INR values; amounts above `₹500` require manager approval (`₹500` itself does not).
 - **Safety:** the tool is a decision aid; staff should follow store policy and manager guidance where applicable.
