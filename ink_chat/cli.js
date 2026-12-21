@@ -1,12 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text, render, useApp, useInput, useStdout } from 'ink';
 import { theme, glyphs, decisionColor } from './theme.js';
+import { SSEParser } from './sse.js';
+import {
+  STREAM_PHASE,
+  applyStreamEvent,
+  createStreamState,
+  failStream,
+  restoredInput,
+} from './stream_state.js';
 
 const h = React.createElement;
 
 const BACKEND_URL = process.env.REFUND_BACKEND_URL;
 const BACKEND_TOKEN = process.env.REFUND_BACKEND_TOKEN || '';
-const MODEL_NAME = process.env.REFUND_MODEL || 'gemini-3.5-flash-lite';
+const MODEL_NAME = process.env.REFUND_MODEL || 'gemini-3.8-flash';
+const FALLBACK_MODEL = process.env.REFUND_FALLBACK_MODEL || '';
 const SOP_SOURCE = process.env.REFUND_SOP_SOURCE || 'Cafe refund SOP.pdf';
 const LOG_NAME = process.env.REFUND_LOG_FILE || 'refunds.json';
 
@@ -215,7 +224,10 @@ function buildHeaderLines(width, compact) {
     span('SOP ', { color: theme.dim }),
     span(SOP_SOURCE, { color: theme.accent }),
     span('  ·  MODEL ', { color: theme.dim }),
-    span(MODEL_NAME, { color: theme.accent }),
+    span(
+      FALLBACK_MODEL ? `${MODEL_NAME} → ${FALLBACK_MODEL}` : MODEL_NAME,
+      { color: theme.accent },
+    ),
     span('  ·  LOG ', { color: theme.dim }),
     span(LOG_NAME, { color: theme.accent }),
   ];
@@ -385,22 +397,63 @@ function formatDraft(draft) {
   return parts.join(' · ');
 }
 
-function buildStatusLine(usableWidth, { loading, spinnerFrame, scrollOffset, draft }) {
+function buildStatusLine(
+  usableWidth,
+  { loading, spinnerFrame, scrollOffset, draft, streamStatus },
+) {
+  const phase = streamStatus?.phase || STREAM_PHASE.IDLE;
+  const model = streamStatus?.model || MODEL_NAME;
   let spans;
   if (loading) {
-    spans = [
-      span(`${glyphs.spinner[spinnerFrame % glyphs.spinner.length]} `, {
-        color: theme.red,
-        bold: true,
-      }),
-      span('PROCESSING REQUEST', { color: theme.beige, bold: true }),
-      span(` // LINK: ${MODEL_NAME} // SOP CHECK PENDING`, { color: theme.dim }),
-    ];
+    const spinner = span(`${glyphs.spinner[spinnerFrame % glyphs.spinner.length]} `, {
+      color: theme.red,
+      bold: true,
+    });
+    if (phase === STREAM_PHASE.RETRYING) {
+      const attempt = streamStatus.attempt || 1;
+      const maxAttempts = streamStatus.maxAttempts || attempt;
+      const wait =
+        streamStatus.delay > 0 ? ` // WAIT ${streamStatus.delay.toFixed(1)}s` : '';
+      spans = [
+        spinner,
+        span('RETRYING', { color: theme.amber, bold: true }),
+        span(` // LINK: ${model} // ATTEMPT ${attempt}/${maxAttempts}${wait}`, {
+          color: theme.dim,
+        }),
+      ];
+    } else if (phase === STREAM_PHASE.SWITCHING) {
+      const fromModel = streamStatus.previousModel || MODEL_NAME;
+      spans = [
+        spinner,
+        span('SWITCHING MODEL', { color: theme.amber, bold: true }),
+        span(` // ${fromModel} → ${model}`, { color: theme.dim }),
+      ];
+    } else {
+      spans = [
+        spinner,
+        span('GENERATING', { color: theme.beige, bold: true }),
+        span(` // LINK: ${model} // SOP CHECK PENDING`, { color: theme.dim }),
+      ];
+    }
   } else if (scrollOffset > 0) {
     spans = [
       span('▲ ', { color: theme.amber }),
       span(`SCROLLBACK +${scrollOffset} lines`, { color: theme.amber }),
       span('  // PgDn to return to live view', { color: theme.dim }),
+    ];
+  } else if (phase === STREAM_PHASE.COMPLETE) {
+    const summary = formatDraft(draft);
+    spans = [
+      span(`${glyphs.verdict} `, { color: theme.olive, bold: true }),
+      span('COMPLETE', { color: theme.olive, bold: true }),
+      span(` // LINK: ${model}`, { color: theme.dim }),
+      ...(summary ? [span(` · ${summary}`, { color: theme.text })] : []),
+    ];
+  } else if (phase === STREAM_PHASE.FAILED) {
+    spans = [
+      span(`${glyphs.system} `, { color: theme.red, bold: true }),
+      span('FAILED', { color: theme.red, bold: true }),
+      span(' // INPUT RESTORED — EDIT AND RESEND', { color: theme.dim }),
     ];
   } else {
     const summary = formatDraft(draft);
@@ -585,6 +638,9 @@ function App() {
   const [sentHistory, setSentHistory] = useState([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [spinnerFrame, setSpinnerFrame] = useState(0);
+  const [streamStatus, setStreamStatus] = useState(() =>
+    createStreamState({ model: MODEL_NAME, fallbackModel: FALLBACK_MODEL }),
+  );
 
   useEffect(() => {
     if (!loading) return undefined;
@@ -609,6 +665,9 @@ function App() {
         setHistoryIndex(-1);
         setScrollOffset(0);
         setDraft(null);
+        setStreamStatus(
+          createStreamState({ model: MODEL_NAME, fallbackModel: FALLBACK_MODEL }),
+        );
         try {
           await fetch(`${BACKEND_URL}/reset`, {
             method: 'POST',
@@ -642,8 +701,96 @@ function App() {
       setLoading(true);
       setScrollOffset(0);
 
+      let streamState = createStreamState({
+        model: MODEL_NAME,
+        fallbackModel: FALLBACK_MODEL,
+        userMessage: text,
+      });
+      setStreamStatus(streamState);
+
+      const assistantId = makeMessageId();
+      const assistantTime = clockLabel();
+      let placeholderAdded = false;
+      let receivedFinal = false;
+      let reader = null;
+
+      const ensurePlaceholder = () => {
+        if (placeholderAdded) return;
+        placeholderAdded = true;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: assistantId,
+            role: 'assistant',
+            text: '',
+            time: assistantTime,
+          },
+        ]);
+      };
+
+      const updateAssistant = (patch) => {
+        setMessages((prev) =>
+          prev.map((msg) => (msg.id === assistantId ? { ...msg, ...patch } : msg)),
+        );
+      };
+
+      const removePlaceholder = () => {
+        if (!placeholderAdded) return;
+        setMessages((prev) => prev.filter((msg) => msg.id !== assistantId));
+      };
+
+      const handleEvent = (evt) => {
+        if (!evt || typeof evt.event !== 'string') return false;
+        if (evt.event === 'status') {
+          streamState = applyStreamEvent(streamState, evt);
+          setStreamStatus(streamState);
+          return false;
+        }
+        if (evt.event === 'reset') {
+          streamState = applyStreamEvent(streamState, evt);
+          setStreamStatus(streamState);
+          if (placeholderAdded) {
+            updateAssistant({
+              text: streamState.text,
+              evaluation: null,
+            });
+          }
+          return false;
+        }
+        if (evt.event === 'delta') {
+          streamState = applyStreamEvent(streamState, evt);
+          setStreamStatus(streamState);
+          if (streamState.text) {
+            ensurePlaceholder();
+            updateAssistant({
+              text: streamState.text,
+            });
+          }
+          return false;
+        }
+        if (evt.event === 'final') {
+          streamState = applyStreamEvent(streamState, evt);
+          setStreamStatus(streamState);
+          const payload = streamState.finalPayload;
+          ensurePlaceholder();
+          if (payload.draft !== undefined) setDraft(payload.draft);
+          updateAssistant({
+            text: streamState.text,
+            evaluation: payload.evaluation || null,
+          });
+          receivedFinal = true;
+          return true;
+        }
+        if (evt.event === 'error') {
+          streamState = applyStreamEvent(streamState, evt);
+          setStreamStatus(streamState);
+          throw new Error(streamState.failure);
+        }
+        return false;
+      };
+
       try {
-        const response = await fetch(`${BACKEND_URL}/chat`, {
+        const response = await fetch(`${BACKEND_URL}/chat/stream`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -651,39 +798,78 @@ function App() {
           },
           body: JSON.stringify({ message: text }),
         });
-        let data = {};
-        try {
-          data = await response.json();
-        } catch {
-          data = {};
-        }
         if (!response.ok) {
+          let data = {};
+          try {
+            data = await response.json();
+          } catch {
+            data = {};
+          }
           throw new Error(data.error || `Request failed (${response.status})`);
         }
-        if (data.draft !== undefined) setDraft(data.draft);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: makeMessageId(),
-            role: 'assistant',
-            text: data.reply || 'I could not generate a reply. Please try again.',
-            time: clockLabel(),
-            evaluation: data.evaluation || null,
-          },
-        ]);
+        if (!response.body) {
+          throw new Error('Streaming response body is unavailable.');
+        }
+        reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        const parser = new SSEParser();
+        let stopReading = false;
+        while (!stopReading) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          for (const evt of parser.feed(chunk)) {
+            if (handleEvent(evt)) {
+              stopReading = true;
+              break;
+            }
+          }
+        }
+        if (!receivedFinal) {
+          const tail = decoder.decode();
+          if (tail) {
+            for (const evt of parser.feed(tail)) {
+              if (handleEvent(evt)) break;
+            }
+          }
+          if (!receivedFinal) {
+            for (const evt of parser.finish()) {
+              if (handleEvent(evt)) break;
+            }
+          }
+        }
+        if (!receivedFinal) {
+          throw new Error('The response stream ended before completion.');
+        }
       } catch (err) {
         const message = err && err.message ? err.message : String(err);
+        streamState = failStream(streamState, message);
+        setStreamStatus(streamState);
+        removePlaceholder();
+        const restored = restoredInput(streamState);
+        setInput(restored);
+        setCursor(Array.from(restored).length);
+        setHistoryIndex(-1);
         setMessages((prev) => [
           ...prev,
           {
             id: makeMessageId(),
             role: 'system',
-            text: `Request failed: ${message}`,
+            text:
+              `Request failed: ${message}\n` +
+              'Incomplete output was cleared; your message was restored to the input box.',
             time: clockLabel(),
             error: true,
           },
         ]);
       } finally {
+        if (reader) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Stream already closed.
+          }
+        }
         setLoading(false);
         setScrollOffset(0);
       }
@@ -826,6 +1012,7 @@ function App() {
     spinnerFrame,
     scrollOffset: clampedOffset,
     draft,
+    streamStatus,
   });
   const inputLines = buildInputLines(usableWidth, input, cursor, loading);
   const children = [];
