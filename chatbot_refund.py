@@ -26,6 +26,8 @@ import random
 import re
 import secrets
 import shutil
+import smtplib
+import ssl
 import subprocess
 import sys
 import threading
@@ -39,6 +41,8 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
@@ -67,8 +71,8 @@ DEFAULT_MODEL = DEFAULT_PRIMARY_MODEL
 DEFAULT_REFUNDS_FILE = SCRIPT_DIR / "refunds.json"
 DEFAULT_DIARY_FILE = SCRIPT_DIR / "data" / "yorha_diary.json"
 DEFAULT_EMAIL_SETTINGS_FILE = SCRIPT_DIR / "data" / "email_settings.json"
-RESEND_API_URL = "https://api.resend.com/emails"
-RESEND_USER_AGENT = "ChaiCornerRefundChecker/1.0"
+GMAIL_SMTP_HOST = "smtp.gmail.com"
+GMAIL_SMTP_PORT = 465
 DEFAULT_EMAIL_TIMEOUT = 10.0
 MAX_EMAIL_ADDRESS_CHARS = 254
 MAX_DIARY_CHARS = 3000
@@ -541,7 +545,7 @@ def load_dotenv(path: Path) -> None:
             os.environ.setdefault(key, value)
 
 
-# ---------- email validation, manager settings, and Resend ----------
+# ---------- email validation, manager settings, and Gmail SMTP ----------
 
 class EmailValidationError(ValueError):
     """Raised when an email address is missing or malformed."""
@@ -701,116 +705,122 @@ class EmailSettingsStore:
 
 
 class EmailSendError(RuntimeError):
-    """Safe, user-facing Resend delivery failure."""
+    """Safe, user-facing Gmail SMTP delivery failure."""
 
 
-def _resend_error_detail(error_data: Any) -> str:
-    """Extract a concise, safe error message from Resend/Cloudflare JSON."""
-    if not isinstance(error_data, dict):
-        return ""
-    message = error_data.get("message")
-    if isinstance(message, str) and message.strip():
-        return f": {message.strip()[:300]}"
-    parts: list[str] = []
-    title = error_data.get("title")
-    detail = error_data.get("detail")
-    error_code = error_data.get("error_code")
-    if isinstance(title, str) and title.strip():
-        parts.append(title.strip())
-    if isinstance(detail, str) and detail.strip():
-        parts.append(detail.strip())
-    if isinstance(error_code, (str, int)) and not isinstance(error_code, bool):
-        code_text = str(error_code).strip()
-        if code_text:
-            parts.append(f"code {code_text}")
-    if not parts:
-        return ""
-    return f": {' — '.join(parts)[:300]}"
-
-
-def send_resend_email(
+def send_gmail_email(
     recipient: Any,
     subject: str,
     text: str,
     *,
-    api_key: str | None = None,
-    sender: str | None = None,
+    address: str | None = None,
+    password: str | None = None,
     timeout: float | None = None,
-    opener: Any = None,
-) -> str | None:
-    """Send one plain-text email through the Resend HTTP API."""
-    key = (
-        api_key
-        if api_key is not None
-        else os.environ.get("RESEND_API_KEY", "")
+    smtp_factory: Any = None,
+) -> None:
+    """Send one plain-text email through Gmail SMTP over SSL."""
+    raw_address = (
+        address
+        if address is not None
+        else os.environ.get("GMAIL_ADDRESS", "")
     ).strip()
-    if not key:
-        raise EmailSendError("RESEND_API_KEY is missing in .env.")
-    sender_raw = (
-        sender
-        if sender is not None
-        else os.environ.get("SENDER_MAIL", "")
-    ).strip()
-    if not sender_raw:
-        raise EmailSendError("SENDER_MAIL is missing in .env.")
+    if not raw_address:
+        raise EmailSendError("GMAIL_ADDRESS is missing in .env.")
     try:
-        sender_address = normalize_email_address(sender_raw)
+        sender_address = normalize_email_address(raw_address)
     except EmailValidationError as exc:
-        raise EmailSendError(f"SENDER_MAIL is invalid: {exc}") from exc
+        raise EmailSendError(f"GMAIL_ADDRESS is invalid: {exc}") from exc
+
+    raw_password = (
+        password
+        if password is not None
+        else os.environ.get("GMAIL_APP_PASSWORD", "")
+    )
+    app_password = re.sub(r"\s+", "", raw_password)
+    if not app_password:
+        raise EmailSendError(
+            "GMAIL_APP_PASSWORD is missing in .env. Create a Google App "
+            "Password (never your normal Gmail password) and add it to .env."
+        )
+
     try:
         recipient_address = normalize_email_address(recipient)
     except EmailValidationError as exc:
         raise EmailSendError(f"Recipient email is invalid: {exc}") from exc
 
-    body = json.dumps(
-        {
-            "from": sender_address,
-            "to": [recipient_address],
-            "subject": str(subject),
-            "text": str(text),
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        RESEND_API_URL,
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": RESEND_USER_AGENT,
-        },
-    )
-    open_url = opener or urllib.request.urlopen
-    try:
-        with open_url(
-            request,
-            timeout=DEFAULT_EMAIL_TIMEOUT if timeout is None else timeout,
-        ) as response:
-            raw_response = response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            error_data = json.loads(exc.read().decode("utf-8", "replace"))
-            detail = _resend_error_detail(error_data)
-        except Exception:
-            pass
-        raise EmailSendError(
-            f"Resend API returned HTTP {exc.code}{detail}."
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", None) or type(exc).__name__
-        raise EmailSendError(f"Resend request failed: {reason}.") from exc
+    message = EmailMessage()
+    message["From"] = sender_address
+    message["To"] = recipient_address
+    message["Subject"] = str(subject)
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid()
+    message.set_content(str(text), subtype="plain", charset="utf-8")
 
+    context = ssl.create_default_context()
+    factory = smtp_factory or smtplib.SMTP_SSL
+    smtp: Any = None
     try:
-        parsed = json.loads(raw_response)
-    except json.JSONDecodeError as exc:
-        raise EmailSendError("Resend returned an unreadable response.") from exc
-    if not isinstance(parsed, dict):
-        raise EmailSendError("Resend returned an unreadable response.")
-    provider_id = parsed.get("id")
-    return provider_id if isinstance(provider_id, str) and provider_id else None
+        smtp = factory(
+            GMAIL_SMTP_HOST,
+            GMAIL_SMTP_PORT,
+            timeout=DEFAULT_EMAIL_TIMEOUT if timeout is None else timeout,
+            context=context,
+        )
+        smtp.login(sender_address, app_password)
+        refused = smtp.send_message(
+            message,
+            from_addr=sender_address,
+            to_addrs=[recipient_address],
+        )
+        if refused:
+            raise EmailSendError(
+                "Gmail SMTP refused delivery to the recipient email address."
+            )
+    except EmailSendError:
+        raise
+    except smtplib.SMTPAuthenticationError as exc:
+        raise EmailSendError(
+            "Gmail SMTP authentication failed. Check GMAIL_ADDRESS and use a "
+            "Google App Password in GMAIL_APP_PASSWORD (never your normal "
+            "Gmail password)."
+        ) from exc
+    except smtplib.SMTPRecipientsRefused as exc:
+        raise EmailSendError(
+            "Gmail SMTP rejected the recipient email address."
+        ) from exc
+    except smtplib.SMTPSenderRefused as exc:
+        raise EmailSendError(
+            "Gmail SMTP rejected the sender address. Check GMAIL_ADDRESS."
+        ) from exc
+    except smtplib.SMTPDataError as exc:
+        code = getattr(exc, "smtp_code", None)
+        suffix = f" (SMTP code {code})" if isinstance(code, int) else ""
+        raise EmailSendError(
+            f"Gmail SMTP rejected the message{suffix}."
+        ) from exc
+    except smtplib.SMTPServerDisconnected as exc:
+        raise EmailSendError(
+            "Gmail SMTP disconnected before the message was accepted."
+        ) from exc
+    except TimeoutError as exc:
+        raise EmailSendError("Gmail SMTP request timed out.") from exc
+    except ssl.SSLError as exc:
+        raise EmailSendError("Gmail SMTP TLS connection failed.") from exc
+    except smtplib.SMTPException as exc:
+        raise EmailSendError(
+            f"Gmail SMTP error: {type(exc).__name__}."
+        ) from exc
+    except OSError as exc:
+        raise EmailSendError("Could not connect to Gmail SMTP.") from exc
+    finally:
+        if smtp is not None:
+            try:
+                smtp.quit()
+            except Exception:
+                try:
+                    smtp.close()
+                except Exception:
+                    pass
 
 
 def load_sop_text() -> tuple[str, str]:
@@ -1026,7 +1036,7 @@ def build_customer_decision_email(record: dict[str, Any]) -> tuple[str, str]:
 
 
 class EmailNotifier:
-    """Builds and sends manager/customer notifications through Resend."""
+    """Builds and sends manager/customer notifications through Gmail SMTP."""
 
     def __init__(
         self,
@@ -1042,7 +1052,7 @@ class EmailNotifier:
     def _deliver(
         self, recipient: str, subject: str, text: str
     ) -> EmailDelivery:
-        sender_func = self.sender or send_resend_email
+        sender_func = self.sender or send_gmail_email
         try:
             provider_id = sender_func(
                 recipient,
@@ -5118,8 +5128,8 @@ def run_self_test() -> int:
     import tempfile
 
     # Never let a developer's real email configuration trigger network calls.
-    os.environ["RESEND_API_KEY"] = ""
-    os.environ["SENDER_MAIL"] = ""
+    os.environ["GMAIL_ADDRESS"] = ""
+    os.environ["GMAIL_APP_PASSWORD"] = ""
     os.environ["MANAGER_MAIL"] = ""
     os.environ["EMAIL_SETTINGS_FILE"] = str(
         Path(tempfile.gettempdir())
@@ -6808,7 +6818,7 @@ def run_self_test() -> int:
                 == 3,
             )
 
-    # ---------- email settings, Resend client, templates, and notifier ----------
+    # ---------- email settings, Gmail SMTP client, templates, and notifier ----------
     with tempfile.TemporaryDirectory() as email_tmp:
         email_dir = Path(email_tmp)
         settings_path = email_dir / "data" / "email_settings.json"
@@ -6901,130 +6911,305 @@ def run_self_test() -> int:
                 == "EnvSaved@example.com",
             )
 
-        captured_requests: list[tuple[Any, Any]] = []
+        smtp_records: list[dict[str, Any]] = []
 
-        def fake_opener(request, timeout=None):
-            captured_requests.append((request, timeout))
-            return io.BytesIO(b'{"id":"email_123"}')
+        def fake_smtp_factory(
+            records: list[dict[str, Any]],
+            *,
+            login_error: Exception | None = None,
+            send_error: Exception | None = None,
+            send_result: dict[str, Any] | None = None,
+            init_error: Exception | None = None,
+        ) -> Any:
+            class FakeSMTP:
+                def __init__(self, host, port, *, timeout=None, context=None):
+                    self.record = {
+                        "host": host,
+                        "port": port,
+                        "timeout": timeout,
+                        "context": context,
+                        "login": None,
+                        "message": None,
+                        "from_addr": None,
+                        "to_addrs": None,
+                        "quit": False,
+                    }
+                    records.append(self.record)
+                    if init_error is not None:
+                        raise init_error
 
-        provider_id = send_resend_email(
-            "customer@example.com",
-            "Subject",
-            "Body text",
-            api_key="re_test_secret",
-            sender="sender@example.com",
-            timeout=3.5,
-            opener=fake_opener,
-        )
-        resend_request, resend_timeout = captured_requests[0]
-        resend_headers = {
-            key.lower(): value
-            for key, value in resend_request.header_items()
-        }
-        resend_payload = json.loads(resend_request.data.decode("utf-8"))
+                def login(self, address, password):
+                    self.record["login"] = (address, password)
+                    if login_error is not None:
+                        raise login_error
+
+                def send_message(self, message, *, from_addr=None, to_addrs=None):
+                    self.record["message"] = message
+                    self.record["from_addr"] = from_addr
+                    self.record["to_addrs"] = to_addrs
+                    if send_error is not None:
+                        raise send_error
+                    return send_result or {}
+
+                def quit(self):
+                    self.record["quit"] = True
+
+            return FakeSMTP
+
+        success_smtp = fake_smtp_factory(smtp_records)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GMAIL_ADDRESS": "sender@gmail.com",
+                "GMAIL_APP_PASSWORD": "abcd efgh ijkl mnop",
+            },
+        ):
+            send_result = send_gmail_email(
+                "customer@example.com",
+                "Subject",
+                "Body text ₹",
+                timeout=3.5,
+                smtp_factory=success_smtp,
+            )
+        smtp_record = smtp_records[0]
+        smtp_message = smtp_record["message"]
         check(
-            "Resend sender posts expected JSON payload and auth headers",
-            provider_id == "email_123"
-            and resend_request.full_url == RESEND_API_URL
-            and resend_request.get_method() == "POST"
-            and resend_headers.get("authorization") == "Bearer re_test_secret"
-            and "application/json" in resend_headers.get("content-type", "")
-            and resend_headers.get("user-agent") == RESEND_USER_AGENT
-            and "python-urllib" not in resend_headers.get("user-agent", "").lower()
-            and resend_payload
-            == {
-                "from": "sender@example.com",
-                "to": ["customer@example.com"],
-                "subject": "Subject",
-                "text": "Body text",
-            }
-            and resend_timeout == 3.5,
+            "Gmail SMTP uses SSL port 465, env credentials, and plain-text message",
+            send_result is None
+            and GMAIL_SMTP_HOST == "smtp.gmail.com"
+            and GMAIL_SMTP_PORT == 465
+            and smtp_record["host"] == "smtp.gmail.com"
+            and smtp_record["port"] == 465
+            and smtp_record["timeout"] == 3.5
+            and isinstance(smtp_record["context"], ssl.SSLContext)
+            and smtp_record["context"].verify_mode == ssl.CERT_REQUIRED
+            and smtp_record["context"].check_hostname is True
+            and smtp_record["login"]
+            == ("sender@gmail.com", "abcdefghijklmnop")
+            and smtp_message["From"] == "sender@gmail.com"
+            and smtp_message["To"] == "customer@example.com"
+            and smtp_message["Subject"] == "Subject"
+            and smtp_message["Date"]
+            and smtp_message["Message-ID"]
+            and smtp_message.get_content_type() == "text/plain"
+            and smtp_message.get_content().strip() == "Body text ₹"
+            and smtp_record["from_addr"] == "sender@gmail.com"
+            and smtp_record["to_addrs"] == ["customer@example.com"]
+            and smtp_record["quit"] is True,
         )
-        missing_key_error = ""
-        try:
-            send_resend_email(
+
+        no_smtp_calls: list[Any] = []
+
+        def forbidden_smtp_factory(*args, **kwargs):
+            no_smtp_calls.append((args, kwargs))
+            raise AssertionError("SMTP should not be contacted")
+
+        def email_error_text(call):
+            try:
+                call()
+            except EmailSendError as exc:
+                return str(exc)
+            return ""
+
+        missing_address_error = email_error_text(
+            lambda: send_gmail_email(
                 "customer@example.com",
                 "Subject",
                 "Body",
-                api_key="",
-                sender="sender@example.com",
+                address="",
+                password="secret_app_password",
+                smtp_factory=forbidden_smtp_factory,
             )
-        except EmailSendError as exc:
-            missing_key_error = str(exc)
-        check(
-            "Resend sender reports missing API key safely",
-            "RESEND_API_KEY" in missing_key_error,
         )
-
-        def failing_opener(request, timeout=None):
-            raise urllib.error.HTTPError(
-                RESEND_API_URL,
-                422,
-                "Unprocessable",
-                {},
-                io.BytesIO(b'{"message":"Invalid from address"}'),
-            )
-
-        resend_error_text = ""
-        try:
-            send_resend_email(
+        missing_password_error = email_error_text(
+            lambda: send_gmail_email(
                 "customer@example.com",
                 "Subject",
                 "Body",
-                api_key="re_secret_key",
-                sender="sender@example.com",
-                opener=failing_opener,
+                address="sender@gmail.com",
+                password="",
+                smtp_factory=forbidden_smtp_factory,
             )
-        except EmailSendError as exc:
-            resend_error_text = str(exc)
+        )
         check(
-            "Resend HTTP errors are surfaced without leaking API keys",
-            "HTTP 422" in resend_error_text
-            and "Invalid from address" in resend_error_text
-            and "re_secret_key" not in resend_error_text,
+            "Gmail SMTP reports missing credentials without connecting",
+            "GMAIL_ADDRESS is missing" in missing_address_error
+            and "secret_app_password" not in missing_address_error
+            and "GMAIL_APP_PASSWORD is missing" in missing_password_error
+            and "Google App Password" in missing_password_error
+            and "normal Gmail password" in missing_password_error
+            and no_smtp_calls == [],
+        )
+        invalid_sender_error = email_error_text(
+            lambda: send_gmail_email(
+                "customer@example.com",
+                "Subject",
+                "Body",
+                address="not-an-address",
+                password="secret_app_password",
+                smtp_factory=forbidden_smtp_factory,
+            )
+        )
+        invalid_recipient_error = email_error_text(
+            lambda: send_gmail_email(
+                "not-an-address",
+                "Subject",
+                "Body",
+                address="sender@gmail.com",
+                password="secret_app_password",
+                smtp_factory=forbidden_smtp_factory,
+            )
+        )
+        check(
+            "Gmail SMTP validates sender and recipient addresses before connecting",
+            "GMAIL_ADDRESS is invalid" in invalid_sender_error
+            and "Recipient email is invalid" in invalid_recipient_error
+            and "secret_app_password" not in invalid_sender_error
+            and "secret_app_password" not in invalid_recipient_error
+            and no_smtp_calls == [],
         )
 
-        def cloudflare_403_opener(request, timeout=None):
-            raise urllib.error.HTTPError(
-                RESEND_API_URL,
-                403,
-                "Forbidden",
-                {},
-                io.BytesIO(
-                    json.dumps(
-                        {
-                            "type": "https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1010/",
-                            "title": "Error 1010: Access denied",
-                            "status": 403,
-                            "detail": (
-                                "The site owner has blocked access based on your "
-                                "browser's signature."
-                            ),
-                            "error_code": 1010,
-                        }
-                    ).encode("utf-8")
+        auth_records: list[dict[str, Any]] = []
+        auth_error = email_error_text(
+            lambda: send_gmail_email(
+                "customer@example.com",
+                "Subject",
+                "Body",
+                address="sender@gmail.com",
+                password="secret_app_password",
+                smtp_factory=fake_smtp_factory(
+                    auth_records,
+                    login_error=smtplib.SMTPAuthenticationError(
+                        535, b"5.7.8 Username and Password not accepted"
+                    ),
                 ),
             )
+        )
+        check(
+            "Gmail SMTP authentication failures explain App Passwords safely",
+            "authentication failed" in auth_error
+            and "Google App Password" in auth_error
+            and "normal Gmail password" in auth_error
+            and "secret_app_password" not in auth_error
+            and auth_records[0]["quit"] is True,
+        )
 
-        cloudflare_error_text = ""
-        try:
-            send_resend_email(
+        refused_records: list[dict[str, Any]] = []
+        refused_error = email_error_text(
+            lambda: send_gmail_email(
                 "customer@example.com",
                 "Subject",
                 "Body",
-                api_key="re_secret_key",
-                sender="sender@example.com",
-                opener=cloudflare_403_opener,
+                address="sender@gmail.com",
+                password="secret_app_password",
+                smtp_factory=fake_smtp_factory(
+                    refused_records,
+                    send_result={
+                        "customer@example.com": (550, b"5.1.1 No such user")
+                    },
+                ),
             )
-        except EmailSendError as exc:
-            cloudflare_error_text = str(exc)
+        )
+        rejected_records: list[dict[str, Any]] = []
+        rejected_error = email_error_text(
+            lambda: send_gmail_email(
+                "customer@example.com",
+                "Subject",
+                "Body",
+                address="sender@gmail.com",
+                password="secret_app_password",
+                smtp_factory=fake_smtp_factory(
+                    rejected_records,
+                    send_error=smtplib.SMTPRecipientsRefused(
+                        {"customer@example.com": (550, b"5.1.1 No such user")}
+                    ),
+                ),
+            )
+        )
         check(
-            "Cloudflare/Resend 403 details are surfaced safely",
-            "HTTP 403" in cloudflare_error_text
-            and "Error 1010: Access denied" in cloudflare_error_text
-            and "browser's signature" in cloudflare_error_text
-            and "code 1010" in cloudflare_error_text
-            and "re_secret_key" not in cloudflare_error_text,
+            "Gmail SMTP recipient refusals are surfaced safely",
+            "refused delivery" in refused_error
+            and "rejected the recipient" in rejected_error
+            and "secret_app_password" not in refused_error
+            and "secret_app_password" not in rejected_error
+            and refused_records[0]["quit"] is True
+            and rejected_records[0]["quit"] is True,
+        )
+
+        timeout_records: list[dict[str, Any]] = []
+        timeout_error = email_error_text(
+            lambda: send_gmail_email(
+                "customer@example.com",
+                "Subject",
+                "Body",
+                address="sender@gmail.com",
+                password="secret_app_password",
+                smtp_factory=fake_smtp_factory(
+                    timeout_records, send_error=TimeoutError("timed out")
+                ),
+            )
+        )
+        disconnect_records: list[dict[str, Any]] = []
+        disconnect_error = email_error_text(
+            lambda: send_gmail_email(
+                "customer@example.com",
+                "Subject",
+                "Body",
+                address="sender@gmail.com",
+                password="secret_app_password",
+                smtp_factory=fake_smtp_factory(
+                    disconnect_records,
+                    send_error=smtplib.SMTPServerDisconnected("closed"),
+                ),
+            )
+        )
+        data_records: list[dict[str, Any]] = []
+        data_error = email_error_text(
+            lambda: send_gmail_email(
+                "customer@example.com",
+                "Subject",
+                "Body",
+                address="sender@gmail.com",
+                password="secret_app_password",
+                smtp_factory=fake_smtp_factory(
+                    data_records,
+                    send_error=smtplib.SMTPDataError(
+                        550, b"5.7.1 Message rejected"
+                    ),
+                ),
+            )
+        )
+        connect_records: list[dict[str, Any]] = []
+        connect_error = email_error_text(
+            lambda: send_gmail_email(
+                "customer@example.com",
+                "Subject",
+                "Body",
+                address="sender@gmail.com",
+                password="secret_app_password",
+                smtp_factory=fake_smtp_factory(
+                    connect_records, init_error=OSError("network unreachable")
+                ),
+            )
+        )
+        check(
+            "Gmail SMTP timeout, disconnect, data, and connection errors are safe",
+            "timed out" in timeout_error
+            and "disconnected" in disconnect_error
+            and "rejected the message (SMTP code 550)" in data_error
+            and "Could not connect to Gmail SMTP" in connect_error
+            and all(
+                "secret_app_password" not in message
+                for message in (
+                    timeout_error,
+                    disconnect_error,
+                    data_error,
+                    connect_error,
+                )
+            )
+            and timeout_records[0]["quit"] is True
+            and disconnect_records[0]["quit"] is True
+            and data_records[0]["quit"] is True,
         )
 
         pending_record = build_record(
@@ -7131,8 +7316,8 @@ def run_self_test() -> int:
             os.environ,
             {
                 "MANAGER_MAIL": "",
-                "RESEND_API_KEY": "",
-                "SENDER_MAIL": "",
+                "GMAIL_ADDRESS": "",
+                "GMAIL_APP_PASSWORD": "",
             },
         ):
             missing_delivery = unconfigured_notifier.notify_manager_pending(
@@ -7182,7 +7367,9 @@ def run_self_test() -> int:
         def email_sender(recipient, subject, text, *, timeout=None):
             if fail_next["value"]:
                 fail_next["value"] = False
-                raise EmailSendError("Resend API returned HTTP 500.")
+                raise EmailSendError(
+                    "Gmail SMTP delivery failed (SMTP code 550)."
+                )
             outbox.append(
                 {"recipient": recipient, "subject": subject, "text": text}
             )
@@ -7549,12 +7736,12 @@ def run_self_test() -> int:
                 and failed_mail_final["evaluation"]["decision"] == "Approve"
                 and len(outbox) == fail_before
                 and any(
-                    "Email warning" in warning and "HTTP 500" in warning
+                    "Email warning" in warning and "SMTP code 550" in warning
                     for warning in failed_mail_final["warnings"]
                 )
                 and failed_mail_record["email_notifications"][-1]["status"]
                 == "failed"
-                and "HTTP 500"
+                and "SMTP code 550"
                 in failed_mail_record["email_notifications"][-1]["error"],
             )
             fail_id = failed_mail_record["id"]
@@ -7642,8 +7829,8 @@ def run_self_test() -> int:
             os.environ,
             {
                 "MANAGER_MAIL": "",
-                "RESEND_API_KEY": "",
-                "SENDER_MAIL": "",
+                "GMAIL_ADDRESS": "",
+                "GMAIL_APP_PASSWORD": "",
             },
         ):
             no_manager_payload = make_payload(
