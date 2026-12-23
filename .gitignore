@@ -23,6 +23,9 @@ Thumbs.db
 # Local/reference documents (not for GitHub)
 Cafe refund SOP.pdf
 
-# Ink frontend dependencies & runtime refund log
+# Ink frontend dependencies & runtime data
 ink_chat/node_modules/
 refunds.json
+
+# Local per-computer YoRHa diary (never committed or synced)
+data/

@@ -9,6 +9,30 @@ import {
   failStream,
   restoredInput,
 } from './stream_state.js';
+import {
+  DEFAULT_TONE,
+  formatToneList,
+  formatToneShow,
+  parseToneCommand,
+  toneChangedMessage,
+  toneHeaderLabel,
+} from './tone.js';
+import {
+  buildCaseBoardModel,
+  buildCaseDetailModel,
+  parseCasesCommand,
+} from './cases.js';
+import {
+  formatMemoryControlResult,
+  formatMemoryShow,
+  formatMemoryStatus,
+  parseMemoryCommand,
+} from './memory.js';
+import {
+  formatManagerEmailChanged,
+  formatManagerEmailStatus,
+  parseManagerEmailCommand,
+} from './email.js';
 
 const h = React.createElement;
 
@@ -20,14 +44,30 @@ const SOP_SOURCE = process.env.REFUND_SOP_SOURCE || 'Cafe refund SOP.pdf';
 const LOG_NAME = process.env.REFUND_LOG_FILE || 'refunds.json';
 
 const HELP_TEXT = [
-  'Describe a refund in plain language: purchase date, whether the bill was shown,',
-  'whether the item was opened/consumed, amount in INR, and payment method (cash/UPI).',
+  'Describe a refund in plain language: product, customer email, purchase date,',
+  'whether the bill was shown, whether the item was opened/consumed, amount in INR,',
+  'and payment method (cash/UPI).',
   'The request date defaults to today unless you mention another date.',
   '',
   'Commands:',
   '  /clear   reset the conversation (refunds.json is kept)',
   '  /help    show this help',
   '  /quit    exit the chatbot',
+  '  /tone    show current personality and available tones',
+  '  /tone list                  list available personalities',
+  '  /tone <name>                switch personality (default, angry, tsundere,',
+  '                              sarcastic, professional, chaotic, friendly)',
+  '  /tone custom <description>  set a custom style for this session',
+  '  /tone reset                 restore the default personality (same as default)',
+  '  /cases [pending|all|resolved]  inspect the read-only Case Board',
+  '  /case <ID>                  show one refund case and its recorded history',
+  '  /memory                     show local diary status',
+  '  /memory show                show the local YoRHa diary',
+  '  /memory on|off              enable/disable diary context and updates',
+  '  /memory clear               erase diary contents (keeps on/off setting)',
+  '  /change_manager_email       show the manager notification address',
+  '  /change_manager_email <email>  change and save the manager email',
+  '  /change_manager_email reset restore the MANAGER_MAIL default',
   'Keys: ↑/↓ recall sent messages · PgUp/PgDn scroll transcript · Esc clear input',
 ].join('\n');
 
@@ -214,11 +254,13 @@ function indentLine(spans, indent) {
 
 // ---------- header ----------
 
-function buildHeaderLines(width, compact) {
+function buildHeaderLines(width, compact, toneName = 'Default') {
   const title = [
     span(`${glyphs.assistant} `, { color: theme.red, bold: true }),
     span('YoRHa', { color: theme.bright, bold: true }),
     span(' // CHAI CORNER CAFÉ REFUND TERMINAL', { color: theme.beige, bold: true }),
+    span('  ·  TONE ', { color: theme.dim }),
+    span(toneName, { color: theme.accent, bold: true }),
   ];
   const meta = [
     span('SOP ', { color: theme.dim }),
@@ -343,6 +385,141 @@ function buildEvaluationLines(ev, usableWidth, indent = 2) {
   return lines;
 }
 
+// ---------- case board / case detail ----------
+
+function boardToneColors(tone) {
+  if (tone === 'pending') return { border: theme.amber, accent: theme.amber };
+  if (tone === 'approved' || tone === 'pass') {
+    return { border: theme.olive, accent: theme.olive };
+  }
+  if (tone === 'rejected' || tone === 'fail') {
+    return { border: theme.red, accent: theme.red };
+  }
+  return { border: theme.border, accent: theme.dim };
+}
+
+function buildBoardLines(board, usableWidth, indent = 2) {
+  const bw = Math.max(20, Math.min(usableWidth - indent, 96));
+  const lines = [];
+
+  if (board.kind === 'cases') {
+    const model = buildCaseBoardModel(board.payload, board.filter);
+    const bc = theme.border;
+    lines.push(
+      indentLine(
+        topBorder(
+          [span(model.title, { color: theme.beige, bold: true })],
+          bw,
+          bc,
+        ),
+        indent,
+      ),
+    );
+    lines.push(
+      indentLine(
+        boxLine([span(model.meta, { color: theme.dim })], bw, bc),
+        indent,
+      ),
+    );
+    if (model.emptyMessage) {
+      lines.push(
+        indentLine(
+          boxLine([span(model.emptyMessage, { color: theme.text })], bw, bc),
+          indent,
+        ),
+      );
+    } else {
+      for (const entry of model.entries) {
+        const colors = boardToneColors(entry.tone);
+        lines.push(
+          indentLine(midBorder(entry.id, bw, colors.border), indent),
+        );
+        for (const row of entry.rows) {
+          const rowColors = row.tone ? boardToneColors(row.tone) : null;
+          addCardRow(
+            lines,
+            indent,
+            bw,
+            colors.border,
+            row.label,
+            row.value,
+            rowColors ? rowColors.accent : theme.dim,
+            rowColors ? rowColors.accent : theme.text,
+          );
+        }
+      }
+    }
+    lines.push(indentLine(bottomBorder(bw, bc), indent));
+    return lines;
+  }
+
+  if (board.kind === 'case') {
+    const model = buildCaseDetailModel(board.payload);
+    const colors = boardToneColors(model.tone);
+    const bc = model.tone === 'unknown' ? theme.border : colors.border;
+    lines.push(
+      indentLine(
+        topBorder(
+          [span(model.title, { color: theme.beige, bold: true })],
+          bw,
+          bc,
+        ),
+        indent,
+      ),
+    );
+    lines.push(
+      indentLine(
+        boxLine(
+          [
+            span(`${model.id}  //  ${model.status}`, {
+              color: colors.accent,
+              bold: true,
+            }),
+          ],
+          bw,
+          bc,
+        ),
+        indent,
+      ),
+    );
+    for (const section of model.sections) {
+      lines.push(
+        indentLine(midBorder(section.title, bw, theme.dim), indent),
+      );
+      if (!section.rows || !section.rows.length) {
+        lines.push(
+          indentLine(
+            boxLine(
+              [span(section.emptyText || '—', { color: theme.dim })],
+              bw,
+              bc,
+            ),
+            indent,
+          ),
+        );
+        continue;
+      }
+      for (const row of section.rows) {
+        const rowColors = row.tone ? boardToneColors(row.tone) : null;
+        addCardRow(
+          lines,
+          indent,
+          bw,
+          bc,
+          row.label,
+          row.value,
+          rowColors ? rowColors.accent : theme.dim,
+          rowColors ? rowColors.accent : theme.text,
+        );
+      }
+    }
+    lines.push(indentLine(bottomBorder(bw, bc), indent));
+    return lines;
+  }
+
+  return lines;
+}
+
 // ---------- transcript ----------
 
 function buildMessageLines(msg, usableWidth) {
@@ -362,6 +539,12 @@ function buildMessageLines(msg, usableWidth) {
   if (msg.time) head.push(span(`  // ${msg.time}`, { color: theme.dim }));
   lines.push(head);
 
+  if (msg.board) {
+    lines.push(...buildBoardLines(msg.board, usableWidth, 2));
+    lines.push([]);
+    return lines;
+  }
+
   const bodyColor = isSystem
     ? msg.error
       ? theme.red
@@ -378,6 +561,18 @@ function buildMessageLines(msg, usableWidth) {
     lines.push([]);
     lines.push(...buildEvaluationLines(msg.evaluation, usableWidth, 2));
   }
+  if (Array.isArray(msg.warnings) && msg.warnings.length) {
+    lines.push([]);
+    for (const warning of msg.warnings) {
+      const wrappedWarning = wrapPlain(
+        `! ${warning}`,
+        Math.max(10, usableWidth - 2),
+      );
+      for (const part of wrappedWarning) {
+        lines.push([span('  '), span(part, { color: theme.amber })]);
+      }
+    }
+  }
   lines.push([]);
   return lines;
 }
@@ -385,6 +580,7 @@ function buildMessageLines(msg, usableWidth) {
 function formatDraft(draft) {
   if (!draft || typeof draft !== 'object') return '';
   const parts = [];
+  if (draft.customer_email) parts.push(`email ${draft.customer_email}`);
   if (draft.purchase_date) parts.push(`purchase ${draft.purchase_date}`);
   if (draft.bill_shown !== null && draft.bill_shown !== undefined) {
     parts.push(`bill ${draft.bill_shown ? 'yes' : 'no'}`);
@@ -482,8 +678,8 @@ function buildFooterSpans() {
     span(' send  ·  ', { color: theme.dim }),
     span('↑↓', { color: theme.beige }),
     span(' history  ·  ', { color: theme.dim }),
-    span('PgUp/PgDn', { color: theme.beige }),
-    span(' scroll  ·  ', { color: theme.dim }),
+    span('/tone', { color: theme.beige }),
+    span(' personality  ·  ', { color: theme.dim }),
     span('/clear', { color: theme.beige }),
     span(' reset  ·  ', { color: theme.dim }),
     span('/quit', { color: theme.beige }),
@@ -621,10 +817,12 @@ function App() {
   const usableWidth = Math.max(24, (size.columns || 100) - 1);
   const layoutRows = Math.max(10, (size.rows || 30) - 1);
   const compact = layoutRows < 18;
+  const [tone, setTone] = useState(() => DEFAULT_TONE);
+  const toneName = toneHeaderLabel(tone);
 
   const headerLines = useMemo(
-    () => buildHeaderLines(usableWidth, compact),
-    [usableWidth, compact],
+    () => buildHeaderLines(usableWidth, compact, toneName),
+    [usableWidth, compact, toneName],
   );
   const chromeRows = headerLines.length + 1 + 3 + (compact ? 0 : 1);
   const viewportRows = Math.max(3, layoutRows - chromeRows);
@@ -649,6 +847,37 @@ function App() {
     }, 110);
     return () => clearInterval(timer);
   }, [loading]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const checkUnresolvedCases = async () => {
+      try {
+        const response = await fetch(`${BACKEND_URL}/cases?filter=unresolved`, {
+          headers: { 'X-Refund-Token': BACKEND_TOKEN },
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        const cases = Array.isArray(data.cases) ? data.cases : [];
+        if (cancelled || cases.length === 0) return;
+        const count = cases.length;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: makeMessageId(),
+            role: 'system',
+            text: `${count} unresolved refund case${count === 1 ? '' : 's'}. Use /cases to inspect.`,
+            time: clockLabel(),
+          },
+        ]);
+      } catch {
+        // Startup notice is optional; never interrupt startup.
+      }
+    };
+    checkUnresolvedCases();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const submit = useCallback(
     async (rawInput) => {
@@ -687,6 +916,286 @@ function App() {
         setInput('');
         setCursor(0);
         setScrollOffset(0);
+        return;
+      }
+
+      const toneCommand = parseToneCommand(text);
+      if (toneCommand) {
+        setInput('');
+        setCursor(0);
+        setHistoryIndex(-1);
+        setScrollOffset(0);
+        const addSystem = (message, isError = false) => {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId(),
+              role: 'system',
+              text: message,
+              time: clockLabel(),
+              error: isError,
+            },
+          ]);
+        };
+        if (toneCommand.type === 'error') {
+          addSystem(toneCommand.message, true);
+          return;
+        }
+        try {
+          let response;
+          if (toneCommand.type === 'set' || toneCommand.type === 'custom') {
+            const body =
+              toneCommand.type === 'custom'
+                ? { tone: 'custom', description: toneCommand.description }
+                : { tone: toneCommand.tone };
+            response = await fetch(`${BACKEND_URL}/tone`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Refund-Token': BACKEND_TOKEN,
+              },
+              body: JSON.stringify(body),
+            });
+          } else {
+            response = await fetch(`${BACKEND_URL}/tone`, {
+              headers: { 'X-Refund-Token': BACKEND_TOKEN },
+            });
+          }
+          let data = {};
+          try {
+            data = await response.json();
+          } catch {
+            data = {};
+          }
+          if (!response.ok) {
+            throw new Error(data.error || `Tone request failed (${response.status})`);
+          }
+          const current = data.current || DEFAULT_TONE;
+          setTone(current);
+          if (toneCommand.type === 'set' || toneCommand.type === 'custom') {
+            addSystem(toneChangedMessage(current));
+          } else {
+            const available = Array.isArray(data.available) ? data.available : [];
+            addSystem(
+              toneCommand.type === 'list'
+                ? formatToneList(current, available)
+                : formatToneShow(current, available),
+            );
+          }
+        } catch (err) {
+          const message = err && err.message ? err.message : String(err);
+          addSystem(`Tone command failed: ${message}`, true);
+        }
+        return;
+      }
+
+      const casesCommand = parseCasesCommand(text);
+      if (casesCommand) {
+        setInput('');
+        setCursor(0);
+        setHistoryIndex(-1);
+        setScrollOffset(0);
+        const addSystem = (message, isError = false) => {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId(),
+              role: 'system',
+              text: message,
+              time: clockLabel(),
+              error: isError,
+            },
+          ]);
+        };
+        if (casesCommand.type === 'error') {
+          addSystem(casesCommand.message, true);
+          return;
+        }
+        try {
+          let response;
+          if (casesCommand.type === 'list') {
+            response = await fetch(
+              `${BACKEND_URL}/cases?filter=${encodeURIComponent(casesCommand.filter)}`,
+              { headers: { 'X-Refund-Token': BACKEND_TOKEN } },
+            );
+          } else {
+            response = await fetch(
+              `${BACKEND_URL}/cases/${encodeURIComponent(casesCommand.id)}`,
+              { headers: { 'X-Refund-Token': BACKEND_TOKEN } },
+            );
+          }
+          let data = {};
+          try {
+            data = await response.json();
+          } catch {
+            data = {};
+          }
+          if (!response.ok) {
+            throw new Error(
+              data.error || `Case request failed (${response.status})`,
+            );
+          }
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId(),
+              role: 'system',
+              text: '',
+              time: clockLabel(),
+              board:
+                casesCommand.type === 'list'
+                  ? {
+                      kind: 'cases',
+                      payload: data,
+                      filter: casesCommand.filter,
+                    }
+                  : { kind: 'case', payload: data },
+            },
+          ]);
+        } catch (err) {
+          const message = err && err.message ? err.message : String(err);
+          addSystem(
+            casesCommand.type === 'list'
+              ? `Case board failed: ${message}`
+              : `Case command failed: ${message}`,
+            true,
+          );
+        }
+        return;
+      }
+
+      const memoryCommand = parseMemoryCommand(text);
+      if (memoryCommand) {
+        setInput('');
+        setCursor(0);
+        setHistoryIndex(-1);
+        setScrollOffset(0);
+        const addSystem = (message, isError = false) => {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId(),
+              role: 'system',
+              text: message,
+              time: clockLabel(),
+              error: isError,
+            },
+          ]);
+        };
+        if (memoryCommand.type === 'error') {
+          addSystem(memoryCommand.message, true);
+          return;
+        }
+        try {
+          let response;
+          if (memoryCommand.type === 'control') {
+            response = await fetch(`${BACKEND_URL}/memory`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Refund-Token': BACKEND_TOKEN,
+              },
+              body: JSON.stringify({ action: memoryCommand.action }),
+            });
+          } else {
+            response = await fetch(`${BACKEND_URL}/memory`, {
+              headers: { 'X-Refund-Token': BACKEND_TOKEN },
+            });
+          }
+          let data = {};
+          try {
+            data = await response.json();
+          } catch {
+            data = {};
+          }
+          if (!response.ok) {
+            throw new Error(
+              data.error || `Memory request failed (${response.status})`,
+            );
+          }
+          if (memoryCommand.type === 'status') {
+            addSystem(formatMemoryStatus(data));
+          } else if (memoryCommand.type === 'show') {
+            addSystem(formatMemoryShow(data));
+          } else {
+            addSystem(
+              formatMemoryControlResult(memoryCommand.action, data),
+            );
+          }
+        } catch (err) {
+          const message = err && err.message ? err.message : String(err);
+          addSystem(`Memory command failed: ${message}`, true);
+        }
+        return;
+      }
+
+      const managerEmailCommand = parseManagerEmailCommand(text);
+      if (managerEmailCommand) {
+        setInput('');
+        setCursor(0);
+        setHistoryIndex(-1);
+        setScrollOffset(0);
+        const addSystem = (message, isError = false) => {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId(),
+              role: 'system',
+              text: message,
+              time: clockLabel(),
+              error: isError,
+            },
+          ]);
+        };
+        if (managerEmailCommand.type === 'error') {
+          addSystem(managerEmailCommand.message, true);
+          return;
+        }
+        try {
+          let response;
+          if (
+            managerEmailCommand.type === 'set' ||
+            managerEmailCommand.type === 'reset'
+          ) {
+            const body =
+              managerEmailCommand.type === 'reset'
+                ? { action: 'reset' }
+                : { action: 'set', email: managerEmailCommand.email };
+            response = await fetch(`${BACKEND_URL}/manager-email`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Refund-Token': BACKEND_TOKEN,
+              },
+              body: JSON.stringify(body),
+            });
+          } else {
+            response = await fetch(`${BACKEND_URL}/manager-email`, {
+              headers: { 'X-Refund-Token': BACKEND_TOKEN },
+            });
+          }
+          let data = {};
+          try {
+            data = await response.json();
+          } catch {
+            data = {};
+          }
+          if (!response.ok) {
+            throw new Error(
+              data.error || `Manager email request failed (${response.status})`,
+            );
+          }
+          if (managerEmailCommand.type === 'show') {
+            addSystem(formatManagerEmailStatus(data));
+          } else {
+            addSystem(
+              formatManagerEmailChanged(managerEmailCommand.type, data),
+            );
+          }
+        } catch (err) {
+          const message = err && err.message ? err.message : String(err);
+          addSystem(`Manager email command failed: ${message}`, true);
+        }
         return;
       }
 
@@ -753,6 +1262,7 @@ function App() {
             updateAssistant({
               text: streamState.text,
               evaluation: null,
+              warnings: [],
             });
           }
           return false;
@@ -777,6 +1287,7 @@ function App() {
           updateAssistant({
             text: streamState.text,
             evaluation: payload.evaluation || null,
+            warnings: Array.isArray(payload.warnings) ? payload.warnings : [],
           });
           receivedFinal = true;
           return true;
